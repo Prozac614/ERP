@@ -1776,10 +1776,9 @@
         AND dh.status = '1'
         AND IFNULL(di.delete_flag, '0') != '1'
         AND IFNULL(dh.delete_flag, '0') != '1'
-        AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
-        <if test="tenantId != null">
-            AND dh.tenant_id = #{tenantId}
-        </if>
+        AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL COALESCE((SELECT ac.months FROM jsh_stock_alert_config ac WHERE ac.tenant_id = dh.tenant_id), 6) MONTH)
+        AND dh.tenant_id = #{tenantId}
+          AND di.tenant_id = #{tenantId}
     </select>
 
     <!-- 批量获取商品过去6个月的销量（仅销售） -->
@@ -1794,10 +1793,9 @@
           AND dh.status = '1'
           AND IFNULL(di.delete_flag, '0') != '1'
           AND IFNULL(dh.delete_flag, '0') != '1'
-          AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
-          <if test="tenantId != null">
-              AND dh.tenant_id = #{tenantId}
-          </if>
+          AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL COALESCE((SELECT ac.months FROM jsh_stock_alert_config ac WHERE ac.tenant_id = dh.tenant_id), 6) MONTH)
+          AND dh.tenant_id = #{tenantId}
+          AND di.tenant_id = #{tenantId}
           <if test="materialIds != null and materialIds.size() > 0">
               AND di.material_id IN
               <foreach collection="materialIds" item="mid" open="(" close=")" separator=",">

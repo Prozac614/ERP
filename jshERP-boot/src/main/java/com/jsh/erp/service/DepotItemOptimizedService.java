@@ -26,6 +26,7 @@ import com.jsh.erp.exception.BusinessRunTimeException;
  */
 @Service
 public class DepotItemOptimizedService {
+    @Resource private StockAlertSettingsService stockAlertSettingsService;
 
     private Logger logger = LoggerFactory.getLogger(DepotItemOptimizedService.class);
 
@@ -45,6 +46,8 @@ public class DepotItemOptimizedService {
      * 获取商品库存统计与每日出库数据 - 实时数据版本
      * 直接查询数据库，无缓存机制
      */
+    @org.springframework.transaction.annotation.Transactional(value="transactionManager", readOnly=true,
+            isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public Map<String, Object> getOptimizedMaterialStockWithDailyOut(
             Integer currentPage, Integer pageSize, String materialParam,
             String beginTime, String endTime, String stockAlertStatus,
@@ -81,6 +84,9 @@ public class DepotItemOptimizedService {
             // 检查库存预警权限并添加到结果中
             boolean hasStockAlertPermission = StockAlertPermissionUtil.hasStockAlertPermission(request);
             resultMap.put("hasStockAlertPermission", hasStockAlertPermission);
+            if (tenantId != null && tenantId > 0) {
+                resultMap.put("stockAlertMonths", stockAlertSettingsService.get(tenantId).get("months"));
+            }
             logger.debug("库存预警权限检查结果: {}", hasStockAlertPermission);
 
         } catch (Exception e) {
@@ -891,102 +897,7 @@ public class DepotItemOptimizedService {
      * @return 更新结果
      */
     public Map<String, Object> calculateAllStockAlertStatus(Long tenantId, Boolean preserveIgnoredStatus) {
-        Map<String, Object> result = new HashMap<>();
-
-        try {
-            logger.info("开始批量计算库存告急状态，租户ID：{}，保留忽略风险状态：{}", tenantId, preserveIgnoredStatus);
-
-            // 获取所有商品（不分页）
-            List<MaterialStockPeriodVo> allStockList = depotItemMapperEx.getMaterialPeriodStockOptimized(
-                    null, 0, Integer.MAX_VALUE, null, tenantId);
-
-            int totalCount = allStockList.size();
-            int updatedCount = 0;
-            int noRiskCount = 0;
-            int alertCount = 0;
-            int ignoredCount = 0;
-
-            for (MaterialStockPeriodVo stock : allStockList) {
-                // 如果需要保留忽略风险状态，且当前商品状态为忽略风险，则跳过
-                if (preserveIgnoredStatus != null && preserveIgnoredStatus &&
-                        "RISK_IGNORED".equals(stock.getStockAlertStatus())) {
-                    ignoredCount++;
-                    continue;
-                }
-
-                // 获取当前库存
-                BigDecimal currentStock = stock.getCurrentPeriodStock();
-                if (currentStock == null) {
-                    currentStock = BigDecimal.ZERO;
-                }
-
-                // 计算过去6个月的销量
-                BigDecimal sixMonthsSales = calculateSixMonthsSales(stock.getMaterialId(), tenantId);
-
-                // 校验逻辑：当前库存 >= 过去六个月总出库量 则无风险，否则库存告急
-                String newStatus;
-                if (currentStock.compareTo(sixMonthsSales) >= 0) {
-                    newStatus = "NO_RISK"; // 无风险
-                    noRiskCount++;
-                } else {
-                    newStatus = "STOCK_ALERT"; // 库存告急
-                    alertCount++;
-                }
-
-                // 更新数据库
-                materialService.updateStockAlertStatus(stock.getMaterialId(), newStatus, sixMonthsSales);
-                updatedCount++;
-
-                if (updatedCount % 100 == 0) {
-                    logger.info("已处理{}个商品", updatedCount);
-                }
-            }
-
-            result.put("success", true);
-            result.put("totalCount", totalCount);
-            result.put("updatedCount", updatedCount);
-            result.put("noRiskCount", noRiskCount);
-            result.put("alertCount", alertCount);
-            result.put("ignoredCount", ignoredCount);
-
-            String message;
-            if (preserveIgnoredStatus != null && preserveIgnoredStatus && ignoredCount > 0) {
-                message = String.format("成功校验%d个商品：无风险%d个，库存告急%d个，跳过忽略风险%d个",
-                        updatedCount, noRiskCount, alertCount, ignoredCount);
-            } else {
-                message = String.format("成功校验%d个商品：无风险%d个，库存告急%d个",
-                        updatedCount, noRiskCount, alertCount);
-            }
-            result.put("message", message);
-
-            logger.info("批量计算库存告急状态完成：总数={}, 更新={}, 无风险={}, 告急={}, 跳过忽略风险={}",
-                    totalCount, updatedCount, noRiskCount, alertCount, ignoredCount);
-
-        } catch (Exception e) {
-            logger.error("批量计算库存告急状态失败", e);
-            result.put("success", false);
-            result.put("message", "计算失败：" + e.getMessage());
-        }
-
-        return result;
-    }
-
-    /**
-     * 计算过去6个月的销量
-     * 
-     * @param materialId 商品ID
-     * @param tenantId   租户ID
-     * @return 过去6个月销量
-     */
-    private BigDecimal calculateSixMonthsSales(Long materialId, Long tenantId) {
-        try {
-            // 这里可以调用已有的查询方法或者创建新的查询
-            // 暂时返回一个模拟值，实际应该查询数据库
-            return depotItemMapperEx.getSixMonthsSalesByMaterialId(materialId, tenantId);
-        } catch (Exception e) {
-            logger.error("计算六个月销量失败，materialId: {}", materialId, e);
-            return BigDecimal.ZERO;
-        }
+        return stockAlertSettingsService.recalculate(tenantId, Boolean.TRUE.equals(preserveIgnoredStatus));
     }
 
     /**

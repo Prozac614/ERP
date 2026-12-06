@@ -117,6 +117,9 @@
         <!-- 操作按钮区域 -->
         <div class="table-operator"  style="margin-top: 5px">
           <a-button @click="handleExport" type="primary" icon="download">导出库存</a-button>
+          <a-button v-if="canEditStockAlert" style="margin-left: 8px" icon="setting" @click="$refs.stockAlertSettings.open()">预警设置</a-button>
+          <span v-if="canEditStockAlert" style="margin-left: 8px">预警周期：{{ stockAlertMonths }}个月</span>
+          <stock-alert-settings-modal ref="stockAlertSettings" @cancel="$refs.stockAlertSettings.visible = false" @saved="loadStockData()" />
           <a-button @click="calculateAllStockAlert"
                     type="default"
                     icon="calculator"
@@ -288,6 +291,7 @@
   import moment from 'moment'
 import { getAction, postAction, downFile } from '@/api/manage'
   import JEllipsis from '@/components/jeecg/JEllipsis'
+  import StockAlertSettingsModal from './modules/StockAlertSettingsModal'
   import StockChartModal from '@/components/charts/StockChartModal'
   import StockValueExcludeShopModal from './modules/StockValueExcludeShopModal'
   // import space removed
@@ -297,6 +301,7 @@ import { getAction, postAction, downFile } from '@/api/manage'
     components: {
       JEllipsis,
       StockChartModal,
+      StockAlertSettingsModal,
       StockValueExcludeShopModal
     },
     data () {
@@ -322,6 +327,8 @@ import { getAction, postAction, downFile } from '@/api/manage'
         calculatingAlert: false, // 库存预警校验加载状态
         refreshingSummary: false, // 刷新汇总数据加载状态
         overrideIgnoredStatus: false, // 是否覆盖忽略风险状态
+        stockAlertMonths: 6,
+        canEditStockAlert: false,
         hasStockAlertPermission: false, // 库存预警权限标识
         // 库存总金额（两位小数）
         totalStockValue: null,
@@ -1328,7 +1335,15 @@ import { getAction, postAction, downFile } from '@/api/manage'
         this.dailyOutData = data.dailyOutData || {}
         
         // 更新权限标识
+        this.stockAlertMonths = data.stockAlertMonths || 6
+        this.defColumns = this.defColumns.map(col => col.dataIndex === 'lastSixMonthsSales'
+          ? { ...col, title: this.stockAlertMonths === 6 ? '近六月出库' : `近${this.stockAlertMonths}月出库` }
+          : col)
         this.hasStockAlertPermission = data.hasStockAlertPermission || false
+        this.canEditStockAlert = false
+        getAction('/stockAlertSettings', {}).then(res => {
+          this.canEditStockAlert = res.code === 200 && res.data.canEdit
+        }).catch(() => { this.canEditStockAlert = false })
         this.applyStockPermissionToColumns(this.hasStockAlertPermission)
         this.loadTotalStockValue()
 
@@ -1386,7 +1401,7 @@ import { getAction, postAction, downFile } from '@/api/manage'
               this.mergeYearData(item, dailyData)
             }
             
-            // 后端已返回 lastSixMonthsSales（仅销售、滚动6个月），无需前端再聚合
+            // 后端已返回 lastSixMonthsSales（仅销售、按公司预警周期），无需前端再聚合
           }
           
           index = endIndex
