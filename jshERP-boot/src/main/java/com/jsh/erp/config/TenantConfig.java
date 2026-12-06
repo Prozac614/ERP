@@ -108,6 +108,12 @@ public class TenantConfig {
                 } else if ("com.jsh.erp.datasource.mappers.MaterialMapperEx.getTotalOutQuantity".equals(ms.getId())) {
                     return true; // 排除简化查询总出库量的方法
                 }
+                // These two queries explicitly constrain tenant and material IDs. The legacy SQL
+                // parser cannot parse the configurable INTERVAL expression with a subquery.
+                if ("com.jsh.erp.datasource.mappers.DepotItemMapperEx.getSixMonthsSalesByMaterialId".equals(ms.getId())
+                        || "com.jsh.erp.datasource.mappers.DepotItemMapperEx.getSixMonthsSalesByMaterialIds".equals(ms.getId())) {
+                    return true;
+                }
                 return false;
             }
         });

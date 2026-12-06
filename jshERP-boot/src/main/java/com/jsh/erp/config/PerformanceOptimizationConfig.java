@@ -22,6 +22,7 @@ import java.util.Map;
 @EnableScheduling
 @EnableCaching
 public class PerformanceOptimizationConfig {
+    @Autowired private com.jsh.erp.service.StockAlertSettingsService stockAlertSettingsService;
 
     private static final Logger logger = LoggerFactory.getLogger(PerformanceOptimizationConfig.class);
 
@@ -135,14 +136,11 @@ public class PerformanceOptimizationConfig {
      */
     @Scheduled(cron = "0 0 8 * * ?") // 每天早上8点
     public void updateStockAlertStatusDaily() {
-        if (depotItemOptimizedService != null) {
+        for (Long tenantId : stockAlertSettingsService.activeTenants()) {
             try {
-                logger.info("开始定时更新库存告急状态");
-                // 调用批量计算方法，保留忽略风险状态（不覆盖用户手动设置的忽略风险）
-                Map<String, Object> result = depotItemOptimizedService.calculateAllStockAlertStatus(null, true);
-                logger.info("定时更新库存告急状态完成：{}", result);
+                stockAlertSettingsService.recalculate(tenantId, true);
             } catch (Exception e) {
-                logger.error("定时更新库存告急状态失败", e);
+                logger.error("公司{}库存预警定时更新失败", tenantId, e);
             }
         }
     }
