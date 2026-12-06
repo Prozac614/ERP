@@ -8,3 +8,24 @@
 
 ## front
 **/*.lock
+
+## Local recovery material, generated output and credentials
+.recovery/
+.test-artifacts/
+**/node_modules/
+*.sql.gz
+*.tar
+*.tar.gz
+*.zip
+*.dpapi
+*.pem
+*.key
+**/.credentials/
+**/.env
+**/.env.local
+**/.env.*.local
+**/known_hosts*
+jshERP-boot/docs/stock_alert_test_deployment.txt
+jshERP-boot/docs/refresh_test_from_production.py
+jshERP-boot/docs/verify_production_snapshot_test.py
+jshERP-boot/docs/verify_sales_lifecycle*.py

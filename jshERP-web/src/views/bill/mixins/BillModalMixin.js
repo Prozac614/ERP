@@ -18,11 +18,32 @@ const ALLOWED_VISIBLE_COLUMN_KEYS = new Set([
   'allPrice'
 ])
 
+const FORCE_HIDE_COLUMNS_BY_PREFIX = {
+  // 采购入库：隐藏仓库列；金额列保持隐藏
+  CGRK: new Set(['allPrice', 'depotId']),
+  // 销售出库/其它入库/其它出库：隐藏单价金额列，同时隐藏名称与仓库列
+  XSCK: new Set(['unitPrice', 'allPrice', 'name', 'depotId']),
+  QTRK: new Set(['unitPrice', 'allPrice', 'name', 'depotId']),
+  QTCK: new Set(['unitPrice', 'allPrice', 'name', 'depotId'])
+}
+
+const FORCE_SHOW_COLUMNS_BY_PREFIX = {
+  CGRK: new Set(['unitPrice'])
+}
+
+const AMOUNT_DISABLED_PREFIXES = new Set(['CGRK', 'XSCK', 'QTRK', 'QTCK'])
+
+// 启用自动保存和关闭确认的单据类型
+const AUTO_SAVE_ENABLED_PREFIXES = new Set(['CGRK', 'XSCK', 'QTRK', 'QTCK'])
+
 export const BillModalMixin = {
   data() {
     return {
       action: '',
       manyAccountBtnStatus: false,
+      // 程序性新增/懒加载新增阶段的滚动抑制
+      initialAddInProgress: false,
+      lazyLoadingInProgress: false,
       supList: [],
       cusList: [],
       retailList: [],
@@ -77,6 +98,13 @@ export const BillModalMixin = {
         labelCol6: { span: 12 },
         wrapperCol6: { span: 12 }
       },
+      // 自动保存相关
+      autoSaveTimer: null,           // 2分钟自动保存计时器
+      autoSaveThrottleTimer: null,   // 节流计时器
+      lastActivityTime: 0,           // 最后活动时间戳
+      AUTO_SAVE_DELAY: 120000,       // 2分钟 = 120000毫秒
+      THROTTLE_DELAY: 500,           // 节流延迟 500毫秒
+      lastAutoSaveRowCount: 0,       // 上次自动保存时的行数（用于100行检测）
     };
   },
   created() {
@@ -89,10 +117,30 @@ export const BillModalMixin = {
   },
   beforeDestroy() {
     document.getElementById(this.prefixNo).removeEventListener('keydown', this.handleOkKey)
+    // 清理自动保存相关资源
+    this.unbindAutoSaveListeners()
+    this.clearAutoSaveTimer()
   },
   computed: {
     readOnly: function () {
       return this.action !== "add" && this.action !== "edit";
+    }
+  },
+  watch: {
+    visible(newVal, oldVal) {
+      if (newVal && !oldVal) {
+        // 弹窗打开
+        this.$nextTick(() => {
+          this.bindAutoSaveListeners()
+          this.startAutoSaveTimer()
+          // 重置上次自动保存行数
+          this.lastAutoSaveRowCount = 0
+        })
+      } else if (!newVal && oldVal) {
+        // 弹窗关闭
+        this.unbindAutoSaveListeners()
+        this.clearAutoSaveTimer()
+      }
     }
   },
   methods: {
@@ -104,6 +152,152 @@ export const BillModalMixin = {
         this.handleOk()
         e.preventDefault()
       }
+    },
+    // 判断当前单据类型是否启用自动保存
+    isAutoSaveEnabled() {
+      return AUTO_SAVE_ENABLED_PREFIXES.has(this.prefixNo)
+    },
+    // 判断是否需要显示关闭确认对话框
+    shouldShowSaveConfirmation() {
+      // 只有在新增或编辑模式下，且是启用自动保存的单据类型
+      return this.isAutoSaveEnabled() && (this.action === 'add' || this.action === 'edit')
+    },
+    // 启动自动保存计时器
+    startAutoSaveTimer() {
+      // 只对启用的单据类型执行自动保存
+      if (!this.isAutoSaveEnabled()) {
+        return
+      }
+
+      // 清除已存在的计时器
+      this.clearAutoSaveTimer()
+
+      // 检查是否应该启动计时器
+      if (this.readOnly || this.confirmLoading) {
+        return
+      }
+
+      // 启动新的计时器
+      this.autoSaveTimer = setTimeout(() => {
+        this.triggerAutoSave()
+      }, this.AUTO_SAVE_DELAY)
+
+      this.lastActivityTime = Date.now()
+    },
+    // 清除自动保存计时器
+    clearAutoSaveTimer() {
+      if (this.autoSaveTimer) {
+        clearTimeout(this.autoSaveTimer)
+        this.autoSaveTimer = null
+      }
+      if (this.autoSaveThrottleTimer) {
+        clearTimeout(this.autoSaveThrottleTimer)
+        this.autoSaveThrottleTimer = null
+      }
+    },
+    // 重置自动保存计时器（带节流）
+    resetAutoSaveTimer() {
+      // 检查禁用条件
+      if (this.readOnly || this.confirmLoading || !this.visible) {
+        return
+      }
+
+      // 使用节流避免过于频繁的重置
+      const now = Date.now()
+      if (now - this.lastActivityTime < this.THROTTLE_DELAY) {
+        // 在节流期内，延迟重置
+        if (this.autoSaveThrottleTimer) {
+          clearTimeout(this.autoSaveThrottleTimer)
+        }
+        this.autoSaveThrottleTimer = setTimeout(() => {
+          this.startAutoSaveTimer()
+        }, this.THROTTLE_DELAY)
+      } else {
+        // 超过节流期，立即重置
+        this.startAutoSaveTimer()
+      }
+    },
+    // 触发自动保存
+    triggerAutoSave() {
+      // 再次检查条件（因为定时器触发时状态可能已改变）
+      if (this.readOnly || this.confirmLoading || !this.visible) {
+        return
+      }
+
+      // 只对启用的单据类型执行自动保存
+      if (!this.isAutoSaveEnabled()) {
+        return
+      }
+
+      // 调用现有的保存方法（会关闭弹窗）
+      this.handleOk()
+    },
+    // 显示100行保存确认对话框
+    show100RowSaveConfirmation(currentCount) {
+      const that = this
+      this.$confirm({
+        title: '提示',
+        content: `已添加${currentCount}行数据，是否要先保存一下？`,
+        okText: '是',
+        cancelText: '否',
+        onOk() {
+          // 用户选择保存
+          console.log(`用户选择保存${currentCount}行数据`)
+          // 更新上次保存行数（防止重复提示）
+          that.lastAutoSaveRowCount = currentCount
+          // 触发保存
+          that.triggerAutoSave()
+        },
+        onCancel() {
+          // 用户选择不保存，继续编辑
+          console.log(`用户选择不保存，继续编辑（当前${currentCount}行）`)
+          // 更新 lastAutoSaveRowCount，避免在同一个100倍数反复提示
+          that.lastAutoSaveRowCount = currentCount
+        }
+      })
+    },
+    // 处理用户活动（节流版）
+    handleUserActivity() {
+      this.resetAutoSaveTimer()
+    },
+    // 绑定事件监听器
+    bindAutoSaveListeners() {
+      const modalEl = document.getElementById(this.prefixNo)
+      if (!modalEl) {
+        return
+      }
+
+      // 鼠标移动（节流）
+      modalEl.addEventListener('mousemove', this.handleUserActivity, { passive: true })
+
+      // 鼠标点击
+      modalEl.addEventListener('click', this.handleUserActivity, { passive: true })
+
+      // 键盘输入
+      modalEl.addEventListener('keydown', this.handleUserActivity, { passive: true })
+
+      // 表单变化
+      modalEl.addEventListener('change', this.handleUserActivity, { passive: true })
+
+      // 输入事件（捕获实时输入）
+      modalEl.addEventListener('input', this.handleUserActivity, { passive: true })
+
+      // 滚动（节流）
+      modalEl.addEventListener('scroll', this.handleUserActivity, { passive: true, capture: true })
+    },
+    // 解绑事件监听器
+    unbindAutoSaveListeners() {
+      const modalEl = document.getElementById(this.prefixNo)
+      if (!modalEl) {
+        return
+      }
+
+      modalEl.removeEventListener('mousemove', this.handleUserActivity)
+      modalEl.removeEventListener('click', this.handleUserActivity)
+      modalEl.removeEventListener('keydown', this.handleUserActivity)
+      modalEl.removeEventListener('change', this.handleUserActivity)
+      modalEl.removeEventListener('input', this.handleUserActivity)
+      modalEl.removeEventListener('scroll', this.handleUserActivity)
     },
     addInit(amountNum) {
       getAction('/sequence/buildNumber').then((res) => {
@@ -414,37 +608,40 @@ export const BillModalMixin = {
       this.close()
     },
     onAdded(event) {
-      let that = this
       const { row, target } = event
-      //自动下滑到最后一行
-      setTimeout(function () {
-        that.$refs.materialDataTable.resetScrollTop((target.rows.length + 1) * that.$refs.materialDataTable.rowHeight)
-      }, 1000)
-      if (this.currentSelectDepotId) {
-        //如果单据选择过仓库，则直接从当前选择的仓库加载
-        target.setValues([{ rowKey: row.id, values: { depotId: this.currentSelectDepotId } }])
-      } else {
-        getAction('/depot/findDepotByCurrentUser').then((res) => {
-          if (res.code === 200) {
-            let arr = res.data
-            if (arr.length === 1) {
-              target.setValues([{ rowKey: row.id, values: { depotId: arr[0].id + '' } }])
-            } else {
-              for (let i = 0; i < arr.length; i++) {
-                if (arr[i].isDefault) {
-                  target.setValues([{ rowKey: row.id, values: { depotId: arr[i].id + '' } }])
-                }
-              }
-            }
-          }
-        })
+
+      // 【100行检测】在所有return之前执行，确保即使在初始化阶段也能检测
+      if (this.isAutoSaveEnabled() && target && target.inputValues) {
+        const currentCount = target.inputValues.length
+        // 当前行数是100的倍数，且与上次提示/保存的行数不同
+        if (currentCount > 0 && currentCount % 100 === 0 && currentCount !== this.lastAutoSaveRowCount) {
+          console.log(`检测到行数达到${currentCount}，弹出保存确认对话框`)
+          // 弹出确认对话框
+          this.show100RowSaveConfirmation(currentCount)
+        }
       }
+
+      // 初始化批量新增或懒加载新增时，不进行自动滚动，避免闪烁
+      if (this.initialAddInProgress || this.lazyLoadingInProgress) {
+        return
+      }
+      // 仅在用户触发的新增行时，滚动到底部以聚焦新增行
+      setTimeout(() => {
+        if (this.$refs.materialDataTable) {
+          this.$refs.materialDataTable.resetScrollTop((target.rows.length + 1) * this.$refs.materialDataTable.rowHeight)
+        }
+      }, 300)
+      // 重置自动保存计时器
+      this.resetAutoSaveTimer()
     },
     //单元值改变一个字符就触发一次
     onValueChange(event) {
       let that = this
+      // 重置自动保存计时器
+      this.resetAutoSaveTimer()
       const { type, row, column, value, target } = event
       let param, snList, batchNumber, operNumber, unitPrice, allPrice, taxRate, taxMoney, taxLastMoney
+      const amountDisabled = this.amountCalculationDisabled()
       switch (column.key) {
         case "depotId":
           that.currentSelectDepotId = row.depotId
@@ -453,6 +650,18 @@ export const BillModalMixin = {
           }
           break;
         case "barCode":
+          // XSCK/QTRK/QTCK：单唛头时仅查询库存，不请求商品详情，不回填金额/单价/名称等
+          if (typeof value === 'string' && value.indexOf(',') === -1
+            && (this.prefixNo === 'XSCK' || this.prefixNo === 'QTRK' || this.prefixNo === 'QTCK')) {
+            const depotIdSelected = this.prefixNo !== 'CGDD' && this.prefixNo !== 'XSDD' ? row.depotId : ''
+            findStockByDepotAndBarCode({ depotId: depotIdSelected, barCode: value }).then((res) => {
+              if (res && res.code === 200) {
+                target.setValues([{ rowKey: row.id, values: { stock: res.data.stock } }])
+                target.$forceUpdate()
+              }
+            })
+            break;
+          }
           const prevOperNumber = row.operNumber
           param = {
             barCode: value,
@@ -489,12 +698,15 @@ export const BillModalMixin = {
                     }
                   }
                   this.materialTable.dataSource = mArr
-                  if (this.prefixNo === 'LSCK' || this.prefixNo === 'LSTH') {
-                    target.statisticsColumns.allPrice = allPriceTotal
-                  } else {
-                    target.statisticsColumns.taxLastMoney = taxLastMoneyTotal
+                  this.normalizeAmountsForDisabled()
+                  if (!amountDisabled) {
+                    if (this.prefixNo === 'LSCK' || this.prefixNo === 'LSTH') {
+                      target.statisticsColumns.allPrice = allPriceTotal
+                    } else {
+                      target.statisticsColumns.taxLastMoney = taxLastMoneyTotal
+                    }
+                    that.autoChangePrice(target)
                   }
-                  that.autoChangePrice(target)
                   //强制渲染
                   target.$forceUpdate()
                 })
@@ -514,7 +726,13 @@ export const BillModalMixin = {
                     }
                     mArr.push(mObj)
                     target.setValues(mArr);
-                    if (prevOperNumber != null && prevOperNumber !== '') {
+                    if (amountDisabled) {
+                      target.setValues([{
+                        rowKey: row.id,
+                        values: { allPrice: 0, taxMoney: 0, taxLastMoney: 0 }
+                      }])
+                    }
+                    if (!amountDisabled && prevOperNumber != null && prevOperNumber !== '') {
                       let restoredOperNumber = Number(prevOperNumber)
                       if (!isNaN(restoredOperNumber)) {
                         const unitPriceNew = Number(mInfoEx.unitPrice) || 0
@@ -535,8 +753,11 @@ export const BillModalMixin = {
                         ])
                       }
                     }
-                    target.recalcAllStatisticsColumns()
-                    that.autoChangePrice(target)
+                    if (!amountDisabled) {
+                      target.recalcAllStatisticsColumns()
+                      that.autoChangePrice(target)
+                    }
+                    this.normalizeAmountsForDisabled()
                     target.autoSelectBySpecialKey('operNumber', row.orderNum)
                     //强制渲染
                     target.$forceUpdate()
@@ -547,6 +768,9 @@ export const BillModalMixin = {
           });
           break;
         case "snList":
+          if (amountDisabled) {
+            break;
+          }
           snList = value
           if (snList) {
             snList = snList.replaceAll('，', ',')
@@ -563,6 +787,9 @@ export const BillModalMixin = {
           }
           break;
         case "batchNumber":
+          if (amountDisabled) {
+            break;
+          }
           //只针对销售出库、采购退货、其它出库
           if (this.prefixNo === 'XSCK' || this.prefixNo === 'CGTH' || this.prefixNo === 'QTCK') {
             batchNumber = value
@@ -609,6 +836,9 @@ export const BillModalMixin = {
           }
           break;
         case "operNumber":
+          if (amountDisabled) {
+            break;
+          }
           operNumber = value - 0
           taxRate = row.taxRate - 0 //税率
           unitPrice = row.unitPrice - 0 //单价
@@ -620,6 +850,9 @@ export const BillModalMixin = {
           that.autoChangePrice(target)
           break;
         case "unitPrice":
+          if (amountDisabled) {
+            break;
+          }
           operNumber = row.operNumber - 0 //数量
           unitPrice = value - 0 //单价
           taxRate = row.taxRate - 0 //税率
@@ -631,6 +864,9 @@ export const BillModalMixin = {
           that.autoChangePrice(target)
           break;
         case "allPrice":
+          if (amountDisabled) {
+            break;
+          }
           operNumber = row.operNumber - 0 //数量
           taxRate = row.taxRate - 0 //税率
           allPrice = value - 0
@@ -642,6 +878,9 @@ export const BillModalMixin = {
           that.autoChangePrice(target)
           break;
         case "taxRate":
+          if (amountDisabled) {
+            break;
+          }
           operNumber = row.operNumber - 0 //数量
           allPrice = row.allPrice - 0
           unitPrice = row.unitPrice - 0
@@ -653,6 +892,9 @@ export const BillModalMixin = {
           that.autoChangePrice(target)
           break;
         case "taxLastMoney":
+          if (amountDisabled) {
+            break;
+          }
           operNumber = row.operNumber - 0 //数量
           taxLastMoney = value - 0
           taxRate = row.taxRate - 0 //税率
@@ -674,6 +916,7 @@ export const BillModalMixin = {
     },
     //转为商品对象
     parseInfoToObj(mInfo) {
+      const amountDisabled = this.amountCalculationDisabled()
       return {
         barCode: mInfo.mBarCode,
         name: mInfo.name,
@@ -688,10 +931,10 @@ export const BillModalMixin = {
         unit: mInfo.commodityUnit,
         sku: mInfo.sku,
         unitPrice: mInfo.billPrice,
-        allPrice: mInfo.billPrice,
+        allPrice: amountDisabled ? 0 : mInfo.billPrice,
         taxRate: 0,
         taxMoney: 0,
-        taxLastMoney: mInfo.billPrice
+        taxLastMoney: amountDisabled ? 0 : mInfo.billPrice
       }
     },
     //统一保留允许的列，隐藏其余列
@@ -705,6 +948,16 @@ export const BillModalMixin = {
         }
         if (column.__originType == null) {
           column.__originType = column.type
+        }
+        const forceHideSet = FORCE_HIDE_COLUMNS_BY_PREFIX[this.prefixNo]
+        if (forceHideSet && forceHideSet.has(column.key)) {
+          this.changeFormTypes(this.materialTable.columns, column.key, 0)
+          return
+        }
+        const forceShowSet = FORCE_SHOW_COLUMNS_BY_PREFIX[this.prefixNo]
+        if (forceShowSet && forceShowSet.has(column.key)) {
+          column.type = column.__originType
+          return
         }
         if (ALLOWED_VISIBLE_COLUMN_KEYS.has(column.key)) {
           column.type = column.__originType
@@ -767,10 +1020,41 @@ export const BillModalMixin = {
         })
       }
     },
+    amountCalculationDisabled() {
+      return AMOUNT_DISABLED_PREFIXES.has(this.prefixNo)
+    },
+    normalizeAmountsForDisabled() {
+      if (!this.amountCalculationDisabled()) {
+        return
+      }
+      if (!this.materialTable || !(this.materialTable.dataSource instanceof Array)) {
+        return
+      }
+      this.materialTable.dataSource.forEach(item => {
+        if (item) {
+          item.allPrice = 0
+          item.taxMoney = 0
+          item.taxLastMoney = 0
+        }
+      })
+    },
     //删除一行或多行的时候触发
     onDeleted(ids, target) {
       target.recalcAllStatisticsColumns()
       this.autoChangePrice(target)
+      // 重置自动保存计时器
+      this.resetAutoSaveTimer()
+
+      // 检测是否需要触发100行保存确认
+      if (this.isAutoSaveEnabled() && target && target.inputValues) {
+        const currentCount = target.inputValues.length
+        // 当前行数是100的倍数，且与上次提示/保存的行数不同
+        if (currentCount > 0 && currentCount % 100 === 0 && currentCount !== this.lastAutoSaveRowCount) {
+          console.log(`删除后行数达到${currentCount}，弹出保存确认对话框`)
+          // 弹出确认对话框
+          this.show100RowSaveConfirmation(currentCount)
+        }
+      }
     },
     //根据仓库和唛头查询库存
     getStockByDepotBarCode(row, target) {
@@ -783,6 +1067,9 @@ export const BillModalMixin = {
     },
     //改变优惠、本次付款、欠款的值
     autoChangePrice(target) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       let allTaxLastMoney = target && target.statisticsColumns && target.statisticsColumns.taxLastMoney ?
         parseFloat(target.statisticsColumns.taxLastMoney) || 0 : 0
       let discount = parseFloat(this.form.getFieldValue('discount')) || 0
@@ -805,6 +1092,9 @@ export const BillModalMixin = {
     },
     //改变优惠率
     onChangeDiscount(e) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       const value = parseFloat(e.target.value) || 0
       let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
       let deposit = this.form.getFieldValue('deposit') ? parseFloat(this.form.getFieldValue('deposit')) || 0 : 0
@@ -828,6 +1118,9 @@ export const BillModalMixin = {
     },
     //改变付款优惠
     onChangeDiscountMoney(e) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       const value = parseFloat(e.target.value) || 0
       let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
       let deposit = this.form.getFieldValue('deposit') ? parseFloat(this.form.getFieldValue('deposit')) || 0 : 0
@@ -851,6 +1144,9 @@ export const BillModalMixin = {
     },
     //其它费用
     onChangeOtherMoney(e) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       const value = parseFloat(e.target.value) || 0
       let discountLastMoney = parseFloat(this.form.getFieldValue('discountLastMoney')) || 0
       let deposit = this.form.getFieldValue('deposit') ? parseFloat(this.form.getFieldValue('deposit')) || 0 : 0
@@ -865,6 +1161,9 @@ export const BillModalMixin = {
     },
     //改变扣除订金
     onChangeDeposit(e) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       const value = parseFloat(e.target.value) || 0
       let discountLastMoney = parseFloat(this.form.getFieldValue('discountLastMoney')) || 0
       let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
@@ -879,6 +1178,9 @@ export const BillModalMixin = {
     },
     //改变本次付款
     onChangeChangeAmount(e) {
+      if (this.amountCalculationDisabled()) {
+        return
+      }
       const value = parseFloat(e.target.value) || 0
       let discountLastMoney = parseFloat(this.form.getFieldValue('discountLastMoney')) || 0
       let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
@@ -894,6 +1196,7 @@ export const BillModalMixin = {
     //切换客户信息改变商品单价
     handleOrganChange(value) {
       let organId = value
+      const amountDisabled = this.amountCalculationDisabled()
       this.getAllTable().then(tables => {
         return getListData(this.form, tables)
       }).then(allValues => {
@@ -937,6 +1240,19 @@ export const BillModalMixin = {
                 }
               }
               this.materialTable.dataSource = newDetailArr
+              if (amountDisabled) {
+                this.normalizeAmountsForDisabled()
+                this.$nextTick(() => {
+                  this.form.setFieldsValue({
+                    'discount': 0,
+                    'discountMoney': 0,
+                    'discountLastMoney': 0,
+                    'changeAmount': 0,
+                    'debt': 0
+                  })
+                })
+                return
+              }
               //更新优惠后金额、本次付款等信息
               for (let newDetail of newDetailArr) {
                 allLastMoney = allLastMoney + (parseFloat(newDetail.allPrice) || 0)
@@ -982,6 +1298,7 @@ export const BillModalMixin = {
     //扫码之后回车
     scanPressEnter() {
       let that = this
+      const amountDisabled = this.amountCalculationDisabled()
       if (this.scanBarCode) {
         this.getAllTable().then(tables => {
           return getListData(this.form, tables)
@@ -1067,32 +1384,45 @@ export const BillModalMixin = {
                 }
               }
               this.materialTable.dataSource = newDetailArr
-              //更新优惠后金额、本次付款等信息
-              for (let newDetail of newDetailArr) {
-                allLastMoney = allLastMoney + (parseFloat(newDetail.allPrice) || 0)
-                allTaxLastMoney = allTaxLastMoney + (parseFloat(newDetail.taxLastMoney) || 0)
-              }
-              let discount = parseFloat(this.form.getFieldValue('discount')) || 0
-              let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
-              let deposit = this.form.getFieldValue('deposit') ? parseFloat(this.form.getFieldValue('deposit')) || 0 : 0
-              let discountMoney = parseFloat((discount * 0.01 * allTaxLastMoney).toFixed(2)) || 0
-              let discountLastMoney = parseFloat((allTaxLastMoney - discountMoney).toFixed(2)) || 0
-              let changeAmountNew = parseFloat((discountLastMoney + otherMoney).toFixed(2)) || 0
-              if (deposit) {
-                changeAmountNew = parseFloat((changeAmountNew - deposit).toFixed(2)) || 0
-              }
-              if (this.prefixNo === 'LSCK' || this.prefixNo === 'LSTH') {
+              this.normalizeAmountsForDisabled()
+              if (amountDisabled) {
                 this.$nextTick(() => {
-                  this.form.setFieldsValue({ 'changeAmount': allLastMoney, 'getAmount': allLastMoney, 'backAmount': 0 })
-                });
-              } else {
-                this.$nextTick(() => {
-                  changeAmountNew = this.prefixNo === 'CGDD' || this.prefixNo === 'XSDD' ? 0 : changeAmountNew
                   this.form.setFieldsValue({
-                    'discount': discount, 'discountMoney': discountMoney, 'discountLastMoney': discountLastMoney,
-                    'changeAmount': changeAmountNew, 'debt': 0
+                    'discount': 0,
+                    'discountMoney': 0,
+                    'discountLastMoney': 0,
+                    'changeAmount': 0,
+                    'debt': 0
                   })
-                });
+                })
+              } else {
+                //更新优惠后金额、本次付款等信息
+                for (let newDetail of newDetailArr) {
+                  allLastMoney = allLastMoney + (parseFloat(newDetail.allPrice) || 0)
+                  allTaxLastMoney = allTaxLastMoney + (parseFloat(newDetail.taxLastMoney) || 0)
+                }
+                let discount = parseFloat(this.form.getFieldValue('discount')) || 0
+                let otherMoney = this.form.getFieldValue('otherMoney') ? parseFloat(this.form.getFieldValue('otherMoney')) || 0 : 0
+                let deposit = this.form.getFieldValue('deposit') ? parseFloat(this.form.getFieldValue('deposit')) || 0 : 0
+                let discountMoney = parseFloat((discount * 0.01 * allTaxLastMoney).toFixed(2)) || 0
+                let discountLastMoney = parseFloat((allTaxLastMoney - discountMoney).toFixed(2)) || 0
+                let changeAmountNew = parseFloat((discountLastMoney + otherMoney).toFixed(2)) || 0
+                if (deposit) {
+                  changeAmountNew = parseFloat((changeAmountNew - deposit).toFixed(2)) || 0
+                }
+                if (this.prefixNo === 'LSCK' || this.prefixNo === 'LSTH') {
+                  this.$nextTick(() => {
+                    this.form.setFieldsValue({ 'changeAmount': allLastMoney, 'getAmount': allLastMoney, 'backAmount': 0 })
+                  });
+                } else {
+                  this.$nextTick(() => {
+                    changeAmountNew = this.prefixNo === 'CGDD' || this.prefixNo === 'XSDD' ? 0 : changeAmountNew
+                    this.form.setFieldsValue({
+                      'discount': discount, 'discountMoney': discountMoney, 'discountLastMoney': discountLastMoney,
+                      'changeAmount': changeAmountNew, 'debt': 0
+                    })
+                  });
+                }
               }
               //置空扫码的内容
               this.scanBarCode = ''
@@ -1115,11 +1445,25 @@ export const BillModalMixin = {
     },
     importItemModalFormOk(data) {
       this.materialTable.dataSource = data
+      this.normalizeAmountsForDisabled()
+      const amountDisabled = this.amountCalculationDisabled()
       this.$nextTick(() => {
+        for (let i = 0; i < data.length; i++) {
+          this.changeColumnShow(data[i])
+        }
+        if (amountDisabled) {
+          this.form.setFieldsValue({
+            'discount': 0,
+            'discountMoney': 0,
+            'discountLastMoney': 0,
+            'changeAmount': 0,
+            'debt': 0
+          })
+          return
+        }
         let discountLastMoney = 0
         for (let i = 0; i < data.length; i++) {
           discountLastMoney += parseFloat(data[i].taxLastMoney) || 0
-          this.changeColumnShow(data[i])
         }
         this.form.setFieldsValue({ 'discountLastMoney': discountLastMoney })
       });

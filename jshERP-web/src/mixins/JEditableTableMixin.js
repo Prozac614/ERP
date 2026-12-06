@@ -152,7 +152,16 @@ export const JEditableTableMixin = {
           this.close()
         } else {
           const message = resolveErrorMessage(res, '操作失败，请稍后重试')
-          if (this.$message && typeof this.$message.warning === 'function') {
+          // 使用信息对话框替代消息提示
+          if (this.$info && typeof this.$info === 'function') {
+            this.$info({
+              title: '验证失败',
+              content: message,
+              okText: '知道了',
+              centered: true
+            })
+          } else if (this.$message && typeof this.$message.warning === 'function') {
+            // 降级方案：使用 message
             this.$message.warning(message)
           }
           this.confirmLoading = false
@@ -185,7 +194,30 @@ export const JEditableTableMixin = {
     },
     /** 关闭按钮点击事件 */
     handleCancel() {
-      this.close()
+      // 检查是否需要显示保存确认对话框
+      const needConfirm = this.shouldShowSaveConfirmation && this.shouldShowSaveConfirmation()
+
+      if (needConfirm) {
+        const that = this
+        this.$confirm({
+          title: '提示',
+          content: '是否需要保存？',
+          okText: '是',
+          cancelText: '否',
+          onOk() {
+            // 用户选择保存，调用保存方法
+            // handleOk会在保存成功后自动关闭弹窗
+            that.handleOk()
+          },
+          onCancel() {
+            // 用户选择不保存，直接关闭
+            that.close()
+          }
+        })
+      } else {
+        // 不需要确认，直接关闭
+        this.close()
+      }
     },
     /** 确定按钮点击事件 */
     handleOk() {
@@ -204,10 +236,29 @@ export const JEditableTableMixin = {
         if (e.error === VALIDATE_NO_PASSED) {
           // 如果有未通过表单验证的子表，就自动跳转到它所在的tab
           this.activeKey = e.index == null ? this.activeKey : this.refKeys[e.index]
+          
+          // 如果有错误行信息，滚动到该行
+          if (typeof e.firstErrorRowIndex === 'number' && e.firstErrorRowIndex >= 0) {
+            this.scrollToErrorRow(e.index, e.firstErrorRowIndex)
+          }
         } else {
           console.error(e)
         }
       })
+    },
+
+    /** 滚动到错误行 */
+    scrollToErrorRow(tableIndex, rowIndex) {
+      // 使用防抖延迟，等待DOM更新
+      setTimeout(() => {
+        const refKey = this.refKeys[tableIndex != null ? tableIndex : 0]
+        const tableRef = this.$refs[refKey]
+        if (tableRef && typeof tableRef.resetScrollTop === 'function') {
+          // 计算滚动位置，行高为42px
+          const scrollTop = rowIndex * 42
+          tableRef.resetScrollTop(scrollTop)
+        }
+      }, 300)
     },
 
     /* --- throw --- */

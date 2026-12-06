@@ -1363,7 +1363,8 @@
             -- 直接从商品表获取库存告急状态
             m.stock_alert_status as stockAlertStatus,
             m.last_six_months_sales as lastSixMonthsSales,
-            m.stock_alert_ignored_at as stockAlertIgnoredAt
+            m.stock_alert_ignored_at as stockAlertIgnoredAt,
+            me.commodity_decimal as retailPrice
         from jsh_material m
         -- 默认条码/价格等扩展信息
         left join jsh_material_extend me on me.material_id = m.id
@@ -1421,6 +1422,151 @@
             and me.tenant_id = #{tenantId}
         where ifnull(m.delete_flag,'0') != '1'
           and m.tenant_id = #{tenantId}
+    </select>
+
+    <!-- 计算排除指定店铺销售出库后的库存总金额 -->
+    <select id="getTotalStockValueExcludeShop" resultType="java.math.BigDecimal">
+        SELECT 
+            COALESCE(ROUND(SUM(
+                (COALESCE(current_stock.stock, 0) - COALESCE(future_impact.total_impact, 0) + COALESCE(exclude_shop.exclude_shop_out, 0)) 
+                * COALESCE(me.commodity_decimal, 0)
+            ), 2), 0) as totalStockValue
+        FROM jsh_material m
+        -- 当前库存（按商品汇总）
+        LEFT JOIN (
+            SELECT material_id, SUM(ifnull(current_number, 0)) as stock
+            FROM jsh_material_current_stock
+            WHERE ifnull(delete_flag, '0') != '1'
+              AND tenant_id = #{tenantId}
+            GROUP BY material_id
+        ) current_stock ON m.id = current_stock.material_id
+        -- 指定日期及之后的所有单据影响（入库-出库），按商品汇总
+        LEFT JOIN (
+            SELECT 
+                di.material_id,
+                SUM(CASE 
+                    WHEN dh.type = '入库' THEN ifnull(di.basic_number, 0)
+                    WHEN dh.type = '出库' THEN -ifnull(di.basic_number, 0)
+                    ELSE 0
+                END) as total_impact
+            FROM jsh_depot_head dh
+            INNER JOIN jsh_depot_item di ON dh.id = di.header_id
+            WHERE dh.status = '1'
+              AND ifnull(dh.delete_flag, '0') != '1'
+              AND ifnull(di.delete_flag, '0') != '1'
+              AND DATE(dh.oper_time) >= DATE(#{targetDate})
+              AND dh.tenant_id = #{tenantId}
+            GROUP BY di.material_id
+        ) future_impact ON m.id = future_impact.material_id
+        -- 指定日期当天指定店铺的销售出库数量（需要加回）
+        LEFT JOIN (
+            SELECT 
+                di.material_id,
+                SUM(ifnull(di.basic_number, 0)) as exclude_shop_out
+            FROM jsh_depot_head dh
+            INNER JOIN jsh_depot_item di ON dh.id = di.header_id
+            WHERE dh.status = '1'
+              AND ifnull(dh.delete_flag, '0') != '1'
+              AND ifnull(di.delete_flag, '0') != '1'
+              AND DATE(dh.oper_time) = DATE(#{targetDate})
+              AND dh.type = '出库'
+              AND dh.sub_type = '销售'
+              AND dh.shop_name = #{excludeShopName}
+              AND dh.tenant_id = #{tenantId}
+            GROUP BY di.material_id
+        ) exclude_shop ON m.id = exclude_shop.material_id
+        -- 默认零售价
+        LEFT JOIN jsh_material_extend me ON m.id = me.material_id
+            AND ifnull(me.delete_flag, '0') != '1'
+            AND me.default_flag = '1'
+            AND me.tenant_id = #{tenantId}
+        WHERE ifnull(m.delete_flag, '0') != '1'
+          AND m.tenant_id = #{tenantId}
+    </select>
+
+    <!-- 查询商品当前库存和默认零售价（复用getTotalStockValueByTenant的逻辑） -->
+    <select id="getMaterialStockAndPrice" resultType="java.util.HashMap">
+        SELECT 
+            m.id as materialId,
+            COALESCE(mcs_sum.current_stock, 0) as currentStock,
+            me.commodity_decimal as commodityDecimal,
+            me.bar_code as barCode
+        FROM jsh_material m
+        -- 实时库存聚合（按物料）- 复用getTotalStockValueByTenant的逻辑
+        LEFT JOIN (
+            SELECT material_id, SUM(ifnull(current_number, 0)) as current_stock
+            FROM jsh_material_current_stock
+            WHERE ifnull(delete_flag, '0') != '1'
+              AND tenant_id = #{tenantId}
+            GROUP BY material_id
+        ) mcs_sum ON mcs_sum.material_id = m.id
+        -- 默认零售价 - 复用getTotalStockValueByTenant的逻辑
+        LEFT JOIN jsh_material_extend me ON m.id = me.material_id
+            AND ifnull(me.delete_flag, '0') != '1'
+            AND me.default_flag = '1'
+            AND me.tenant_id = #{tenantId}
+        WHERE ifnull(m.delete_flag, '0') != '1'
+          AND m.tenant_id = #{tenantId}
+    </select>
+
+    <!-- 查询指定日期及之后的单据影响（按店铺、商品、日期汇总，便于后续计算） -->
+    <select id="getBillImpactByDateRange" resultType="java.util.HashMap">
+        SELECT 
+            di.material_id as materialId,
+            IFNULL(dh.shop_name, '') as shopName,
+            DATE(dh.oper_time) as billDate,
+            dh.type as billType,
+            dh.sub_type as subType,
+            SUM(CASE 
+                WHEN dh.type = '入库' THEN ifnull(di.basic_number, 0)
+                ELSE 0
+            END) as inQuantity,
+            SUM(CASE 
+                WHEN dh.type = '出库' THEN ifnull(di.basic_number, 0)
+                ELSE 0
+            END) as outQuantity,
+            SUM(CASE 
+                WHEN dh.type = '入库' THEN ifnull(di.basic_number, 0)
+                WHEN dh.type = '出库' THEN -ifnull(di.basic_number, 0)
+                ELSE 0
+            END) as totalImpact
+        FROM jsh_depot_head dh
+        INNER JOIN jsh_depot_item di ON dh.id = di.header_id
+        WHERE dh.status = '1'
+          AND ifnull(dh.delete_flag, '0') != '1'
+          AND ifnull(di.delete_flag, '0') != '1'
+          AND DATE(dh.oper_time) >= DATE(#{beginDate})
+          AND DATE(dh.oper_time) &lt;= DATE(#{endDate})
+          AND dh.tenant_id = #{tenantId}
+        GROUP BY di.material_id, IFNULL(dh.shop_name, ''), DATE(dh.oper_time), dh.type, dh.sub_type
+        ORDER BY di.material_id, IFNULL(dh.shop_name, ''), DATE(dh.oper_time)
+    </select>
+
+    <!-- 查询指定日期范围内的单据明细（逐单据） -->
+    <select id="getBillImpactDetailByDateRange" resultType="java.util.HashMap">
+        SELECT
+            dh.id as billId,
+            dh.number as billNumber,
+            DATE(dh.oper_time) as billDate,
+            dh.type as billType,
+            dh.sub_type as subType,
+            IFNULL(dh.shop_name, '') as shopName,
+            di.material_id as materialId,
+            CASE
+                WHEN dh.type = '入库' THEN IFNULL(di.basic_number, 0)
+                WHEN dh.type = '出库' THEN -IFNULL(di.basic_number, 0)
+                ELSE 0
+            END as quantity,
+            di.unit_price as unitPrice
+        FROM jsh_depot_head dh
+        INNER JOIN jsh_depot_item di ON dh.id = di.header_id
+        WHERE dh.status = '1'
+          AND IFNULL(dh.delete_flag, '0') != '1'
+          AND IFNULL(di.delete_flag, '0') != '1'
+          AND DATE(dh.oper_time) >= DATE(#{beginDate})
+          AND DATE(dh.oper_time) &lt;= DATE(#{endDate})
+          AND dh.tenant_id = #{tenantId}
+        ORDER BY DATE(dh.oper_time) ASC, dh.number ASC, di.id ASC
     </select>
 
     <!-- 缺失默认零售价统计（按租户） -->
@@ -1630,10 +1776,9 @@
         AND dh.status = '1'
         AND IFNULL(di.delete_flag, '0') != '1'
         AND IFNULL(dh.delete_flag, '0') != '1'
-        AND dh.oper_time >= DATE_SUB(NOW(), INTERVAL 6 MONTH)
-        <if test="tenantId != null">
-            AND dh.tenant_id = #{tenantId}
-        </if>
+        AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL COALESCE((SELECT ac.months FROM jsh_stock_alert_config ac WHERE ac.tenant_id = dh.tenant_id), 6) MONTH)
+        AND dh.tenant_id = #{tenantId}
+          AND di.tenant_id = #{tenantId}
     </select>
 
     <!-- 批量获取商品过去6个月的销量（仅销售） -->
@@ -1648,10 +1793,9 @@
           AND dh.status = '1'
           AND IFNULL(di.delete_flag, '0') != '1'
           AND IFNULL(dh.delete_flag, '0') != '1'
-          AND dh.oper_time >= DATE_SUB(NOW(), INTERVAL 6 MONTH)
-          <if test="tenantId != null">
-              AND dh.tenant_id = #{tenantId}
-          </if>
+          AND dh.oper_time >= DATE_SUB(CURDATE(), INTERVAL COALESCE((SELECT ac.months FROM jsh_stock_alert_config ac WHERE ac.tenant_id = dh.tenant_id), 6) MONTH)
+          AND dh.tenant_id = #{tenantId}
+          AND di.tenant_id = #{tenantId}
           <if test="materialIds != null and materialIds.size() > 0">
               AND di.material_id IN
               <foreach collection="materialIds" item="mid" open="(" close=")" separator=",">

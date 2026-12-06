@@ -73,7 +73,7 @@
                 </a-form-item>
               </div>
 
-              <div class="filter-item">
+              <div class="filter-item" v-if="hasStockAlertPermission">
                 <a-form-item label="库存状态">
                   <a-select
                     placeholder="请选择库存状态"
@@ -97,6 +97,9 @@
                     v-model="queryParam.shopNames"
                     allowClear
                     :maxTagCount="3"
+                    :open="shopSelectOpen"
+                    @select="handleShopSelect"
+                    @dropdownVisibleChange="handleShopDropdownVisibleChange"
                     style="width:100%"
                   >
                     <a-select-option v-for="shop in shopList" :key="shop.id" :value="shop.name">{{ shop.name }}</a-select-option>
@@ -114,6 +117,9 @@
         <!-- 操作按钮区域 -->
         <div class="table-operator"  style="margin-top: 5px">
           <a-button @click="handleExport" type="primary" icon="download">导出库存</a-button>
+          <a-button v-if="canEditStockAlert" style="margin-left: 8px" icon="setting" @click="$refs.stockAlertSettings.open()">预警设置</a-button>
+          <span v-if="canEditStockAlert" style="margin-left: 8px">预警周期：{{ stockAlertMonths }}个月</span>
+          <stock-alert-settings-modal ref="stockAlertSettings" @cancel="$refs.stockAlertSettings.visible = false" @saved="loadStockData()" />
           <a-button @click="calculateAllStockAlert"
                     type="default"
                     icon="calculator"
@@ -182,11 +188,17 @@
           >
             库存总金额：{{ formatCurrency(totalStockValue) }}
           </span>
-          <a-tooltip placement="left" title="商品库存期间统计表显示各商品的期间库存变动情况。
+          <a-icon 
+            type="calculator" 
+            style="margin-left: 8px; font-size: 18px; color: #1890ff; cursor: pointer;"
+            @click="showStockValueExcludeShopModal"
+            title="查看排除店铺后的库存总金额"
+          />
+          <!-- <a-tooltip placement="left" title="商品库存期间统计表显示各商品的期间库存变动情况。
           支持按商品信息、分类、供应商等条件进行筛选。
           可以导出数据进行进一步分析。" slot="action">
             <a-icon type="question-circle" style="font-size:20px;float:right;" />
-          </a-tooltip>
+          </a-tooltip> -->
         </div>
         <!-- table区域-begin -->
         <div>
@@ -259,6 +271,12 @@
             @cancel="handleChartModalCancel"
           />
           
+          <!-- 排除店铺后的库存总金额弹窗 -->
+          <stock-value-exclude-shop-modal
+            :visible="stockValueExcludeShopModalVisible"
+            :shopList="shopList"
+            @cancel="handleStockValueExcludeShopModalCancel"
+          />
 
 
 
@@ -273,17 +291,21 @@
   import moment from 'moment'
 import { getAction, postAction, downFile } from '@/api/manage'
   import JEllipsis from '@/components/jeecg/JEllipsis'
+  import StockAlertSettingsModal from './modules/StockAlertSettingsModal'
   import StockChartModal from '@/components/charts/StockChartModal'
+  import StockValueExcludeShopModal from './modules/StockValueExcludeShopModal'
   // import space removed
 
   export default {
     name: "IndexChart",
     components: {
       JEllipsis,
-      StockChartModal
+      StockChartModal,
+      StockAlertSettingsModal,
+      StockValueExcludeShopModal
     },
     data () {
-      const defaultColumnKeys = ['action', 'barCode', 'materialName', 'currentPeriodStock', 'lastSixMonthsSales', 'stockAlertStatus']
+      const defaultColumnKeys = ['action', 'barCode', 'materialName', 'currentPeriodStock', 'lastSixMonthsSales', 'retailPrice', 'stockAlertStatus']
       const stockAlertStatusColumn = { title: '库存状态', dataIndex: 'stockAlertStatus', width: 130, align: 'center', scopedSlots: { customRender: 'stockAlertStatusRender' } }
 
       return {
@@ -296,6 +318,7 @@ import { getAction, postAction, downFile } from '@/api/manage'
           shopNames: []
         },
         shopList: [],
+        shopSelectOpen: false,
         loadingRequest: null,
         debouncedLoadDataTimer: null,
         domCheckTimer: null,
@@ -304,9 +327,13 @@ import { getAction, postAction, downFile } from '@/api/manage'
         calculatingAlert: false, // 库存预警校验加载状态
         refreshingSummary: false, // 刷新汇总数据加载状态
         overrideIgnoredStatus: false, // 是否覆盖忽略风险状态
+        stockAlertMonths: 6,
+        canEditStockAlert: false,
         hasStockAlertPermission: false, // 库存预警权限标识
         // 库存总金额（两位小数）
         totalStockValue: null,
+        // 排除店铺后的库存总金额弹窗可见性
+        stockValueExcludeShopModalVisible: false,
         
         // 库存状态选项
         stockAlertStatusOptions: [
@@ -385,6 +412,22 @@ import { getAction, postAction, downFile } from '@/api/manage'
           { title: '商品名称', dataIndex: 'materialName', width: 180, ellipsis: true }, // 🔧 150 → 180px，增加名称显示空间
           { title: '当前库存', dataIndex: 'currentPeriodStock', width: 110, scopedSlots: { customRender: 'customRenderStock' } }, // 🔧 90 → 110px，增加库存数据显示空间
           { title: '近六月出库', dataIndex: 'lastSixMonthsSales', width: 120, align: 'center' },
+          { 
+            title: '单价', 
+            dataIndex: 'retailPrice', 
+            width: 70, 
+            align: 'center',
+            customRender: (text, record) => {
+              if (text === null || text === undefined || text === '') {
+                return '-'
+              }
+              const price = Number(text)
+              if (isNaN(price)) {
+                return '-'
+              }
+              return price
+            }
+          },
           stockAlertStatusColumn // 🔧 110 → 130px，增加状态显示空间
         ],
         stockAlertStatusColumnDef: stockAlertStatusColumn,
@@ -619,6 +662,7 @@ import { getAction, postAction, downFile } from '@/api/manage'
           }
         } else if (hasColumn) {
           this.defColumns = this.defColumns.filter(col => col.dataIndex !== columnKey)
+          this.queryParam.stockAlertStatus = ""
         }
 
         const allowedKeys = this.defColumns.map(col => col.dataIndex)
@@ -693,6 +737,14 @@ import { getAction, postAction, downFile } from '@/api/manage'
           console.error('获取库存总金额失败:', e)
           this.totalStockValue = 0
         }
+      },
+      // 显示排除店铺后的库存总金额弹窗
+      showStockValueExcludeShopModal() {
+        this.stockValueExcludeShopModalVisible = true
+      },
+      // 关闭排除店铺后的库存总金额弹窗
+      handleStockValueExcludeShopModalCancel() {
+        this.stockValueExcludeShopModalVisible = false
       },
       // 金额格式化（两位小数）
       formatCurrency(val) {
@@ -1132,6 +1184,59 @@ import { getAction, postAction, downFile } from '@/api/manage'
         this.searchQuery()
       },
 
+      // 根据维度类型调整日期范围
+      adjustDateRangeByDimension(beginMoment, endMoment, dimensionType) {
+        if (!beginMoment || !endMoment) {
+          return [beginMoment, endMoment]
+        }
+        
+        // 开始日期保持为月/季度/年的第一天
+        let adjustedBegin = beginMoment.clone().startOf('day')
+        let adjustedEnd = endMoment.clone()
+        
+        // 根据维度类型调整结束日期
+        switch(dimensionType) {
+          case 'monthly':
+            // 月维度：结束日期调整为选中月份的最后一天
+            adjustedEnd = adjustedEnd.endOf('month').startOf('day').add(1, 'day').subtract(1, 'second')
+            break
+            
+          case 'quarter':
+            // 季度维度：结束日期调整为选中季度的最后一天
+            adjustedEnd = adjustedEnd.endOf('quarter').startOf('day').add(1, 'day').subtract(1, 'second')
+            break
+            
+          case 'halfYear':
+            // 半年维度：结束日期调整为选中半年的最后一天
+            const endQuarter = adjustedEnd.quarter()
+            if (endQuarter <= 2) {
+              // H1: 结束于6月30日
+              adjustedEnd = adjustedEnd.month(5).endOf('month').startOf('day').add(1, 'day').subtract(1, 'second')
+            } else {
+              // H2: 结束于12月31日
+              adjustedEnd = adjustedEnd.month(11).endOf('month').startOf('day').add(1, 'day').subtract(1, 'second')
+            }
+            break
+            
+          case 'year':
+            // 年维度：结束日期调整为选中年份的最后一天
+            adjustedEnd = adjustedEnd.endOf('year').startOf('day').add(1, 'day').subtract(1, 'second')
+            break
+            
+          case 'daily':
+          default:
+            // 日维度：保持不变
+            break
+        }
+        
+        console.log(`日期范围调整 [${dimensionType}]:`, {
+          原始: `${beginMoment.format('YYYY-MM-DD')} ~ ${endMoment.format('YYYY-MM-DD')}`,
+          调整后: `${adjustedBegin.format('YYYY-MM-DD')} ~ ${adjustedEnd.format('YYYY-MM-DD')}`
+        })
+        
+        return [adjustedBegin, adjustedEnd]
+      },
+
       // 加载库存数据（性能优化版本）
       loadStockData(page) {
         if (page) {
@@ -1163,9 +1268,16 @@ import { getAction, postAction, downFile } from '@/api/manage'
         
         // 根据维度类型处理时间参数
         if (this.queryParam.createTimeRange && this.queryParam.createTimeRange.length === 2) {
-          // 所有维度都使用用户选择的时间范围
-          params.beginTime = this.queryParam.createTimeRange[0].format('YYYY-MM-DD')
-          params.endTime = this.queryParam.createTimeRange[1].format('YYYY-MM-DD')
+          // 根据维度类型调整日期范围
+          const [adjustedBegin, adjustedEnd] = this.adjustDateRangeByDimension(
+            this.queryParam.createTimeRange[0],
+            this.queryParam.createTimeRange[1],
+            this.queryParam.dimensionType
+          )
+          
+          // 所有维度都使用调整后的时间范围
+          params.beginTime = adjustedBegin.format('YYYY-MM-DD')
+          params.endTime = adjustedEnd.format('YYYY-MM-DD')
         } else {
           // 如果没有选择时间范围，获取最近几年的完整数据
           const now = moment()
@@ -1207,6 +1319,14 @@ import { getAction, postAction, downFile } from '@/api/manage'
           console.error('店铺列表请求失败:', error)
         })
       },
+      // 处理店铺下拉框显示状态变化
+      handleShopDropdownVisibleChange(open) {
+        this.shopSelectOpen = open
+      },
+      // 处理店铺选择，选择后自动收起
+      handleShopSelect(value) {
+        this.shopSelectOpen = false
+      },
 
       // 处理API响应数据
       processDataResponse(data) {
@@ -1215,7 +1335,15 @@ import { getAction, postAction, downFile } from '@/api/manage'
         this.dailyOutData = data.dailyOutData || {}
         
         // 更新权限标识
+        this.stockAlertMonths = data.stockAlertMonths || 6
+        this.defColumns = this.defColumns.map(col => col.dataIndex === 'lastSixMonthsSales'
+          ? { ...col, title: this.stockAlertMonths === 6 ? '近六月出库' : `近${this.stockAlertMonths}月出库` }
+          : col)
         this.hasStockAlertPermission = data.hasStockAlertPermission || false
+        this.canEditStockAlert = false
+        getAction('/stockAlertSettings', {}).then(res => {
+          this.canEditStockAlert = res.code === 200 && res.data.canEdit
+        }).catch(() => { this.canEditStockAlert = false })
         this.applyStockPermissionToColumns(this.hasStockAlertPermission)
         this.loadTotalStockValue()
 
@@ -1273,7 +1401,7 @@ import { getAction, postAction, downFile } from '@/api/manage'
               this.mergeYearData(item, dailyData)
             }
             
-            // 后端已返回 lastSixMonthsSales（仅销售、滚动6个月），无需前端再聚合
+            // 后端已返回 lastSixMonthsSales（仅销售、按公司预警周期），无需前端再聚合
           }
           
           index = endIndex
@@ -1838,6 +1966,9 @@ import { getAction, postAction, downFile } from '@/api/manage'
 
   .table-operator {
     margin-bottom: 18px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
     .ant-btn {
       margin-right: 8px;
     }

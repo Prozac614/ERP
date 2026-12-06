@@ -8,6 +8,7 @@ import com.jsh.erp.constants.ExceptionConstants;
 import com.jsh.erp.datasource.entities.*;
 import com.jsh.erp.datasource.mappers.*;
 import com.jsh.erp.datasource.vo.MaterialVoSearch;
+import com.jsh.erp.datasource.vo.PriceChangeContext;
 import com.jsh.erp.exception.BusinessRunTimeException;
 import com.jsh.erp.exception.JshException;
 import com.jsh.erp.utils.*;
@@ -30,6 +31,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.stream.Collectors;
 
 @Service
 public class MaterialService {
@@ -1059,10 +1061,20 @@ public class MaterialService {
             if (meId == 0L) {
                 materialExtendMapper.insertSelective(materialExtend);
             } else {
-                materialExtend.setId(meId);
-                materialExtendMapper.updateByPrimaryKeySelective(materialExtend);
-                // 如果金额为空，此处单独置空
-                materialExtendMapperEx.specialUpdatePrice(materialExtend);
+                // 设置价格变更上下文（导入场景）
+                PriceChangeContext context = new PriceChangeContext();
+                context.setChangeSource(BusinessConstants.PRICE_CHANGE_SOURCE_MATERIAL_IMPORT);
+                context.setChangeReason("商品导入");
+                PriceChangeContextHolder.setContext(context);
+
+                try {
+                    materialExtend.setId(meId);
+                    materialExtendMapper.updateByPrimaryKeySelective(materialExtend);
+                    // 如果金额为空，此处单独置空
+                    materialExtendMapperEx.specialUpdatePrice(materialExtend);
+                } finally {
+                    PriceChangeContextHolder.clearContext();
+                }
             }
         }
     }
@@ -1806,5 +1818,39 @@ public class MaterialService {
         } catch (Exception e) {
             logger.error("更新商品{}信息失败", material.getId(), e);
         }
+    }
+
+    /**
+     * 根据商品ID列表批量查询商品信息
+     * 
+     * @param materialIdList 商品ID列表
+     * @return Map<商品ID, Material对象>
+     */
+    public Map<Long, Material> getMaterialByIdMap(List<Long> materialIdList) {
+        Map<Long, Material> resultMap = new HashMap<>();
+        if (materialIdList == null || materialIdList.isEmpty()) {
+            return resultMap;
+        }
+
+        try {
+            // 去重
+            List<Long> distinctIds = materialIdList.stream().distinct().collect(Collectors.toList());
+
+            // 批量查询
+            List<Material> list = materialMapperEx.getMaterialByIdList(distinctIds);
+
+            // 转换为Map
+            if (list != null && !list.isEmpty()) {
+                for (Material material : list) {
+                    if (material != null && material.getId() != null) {
+                        resultMap.put(material.getId(), material);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.error("批量查询商品信息失败", e);
+        }
+
+        return resultMap;
     }
 }
